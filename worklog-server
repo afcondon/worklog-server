@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""worklog-server: local markdown feed server.
+
+Auto-discovers markdown content across one or more directory trees and serves
+Atom feeds + OPML for subscription in feed readers like NetNewsWire.
+
+Usage:
+    worklog-server                      # start server (scans current directory)
+    worklog-server --root ~/projects    # scan a specific directory
+    worklog-server --list               # list discovered feeds
+    worklog-server --install            # install launchd plist + start
+    worklog-server --uninstall          # stop + remove launchd plist
+    worklog-server --port 9000          # override port
+"""
+
+import argparse
+import html
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from datetime import datetime, timezone
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import quote
+from xml.etree.ElementTree import Element, SubElement, tostring, indent
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+DEFAULT_PORT = 8384
+DEFAULT_AUTHOR = ""
+DEFAULT_ROOTS = [Path.cwd()]
+CONFIG_PATH = Path.home() / ".config" / "worklog-server" / "config.toml"
+PLIST_LABEL = "com.github.worklog-server"
+PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
+
+SKIP_FILES = {"_TEMPLATE.md", "INDEX.md", "README.md"}
+SKIP_DIRS = {".git", "node_modules", "output", ".spago", "archived", ".cache", "__pycache__"}
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    """Load config from TOML file, falling back to defaults."""
+    cfg = {
+        "port": DEFAULT_PORT,
+        "author": DEFAULT_AUTHOR,
+        "roots": [str(r) for r in DEFAULT_ROOTS],
+        "extra_feeds": {},
+    }
+    if CONFIG_PATH.exists():
+        import tomllib
+        with open(CONFIG_PATH, "rb") as f:
+            raw = tomllib.load(f)
+        server = raw.get("server", {})
+        if "port" in server:
+            cfg["port"] = server["port"]
+        if "author" in server:
+            cfg["author"] = server["author"]
+        discovery = raw.get("discovery", {})
+        if "roots" in discovery:
+            cfg["roots"] = discovery["roots"]
+        feeds = raw.get("feeds", {})
+        cfg["extra_feeds"] = feeds
+    return cfg
+
+
+def ensure_config():
+    """Create default config file if it doesn't exist."""
+    if CONFIG_PATH.exists():
+        return
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(textwrap.dedent("""\
+        # worklog-server configuration
+        # All settings are optional -- the server works with zero config.
+
+        [server]
+        port = 8384
+        # author = "Your Name"
+
+        [discovery]
+        # roots = ["."]
+
+        # Add extra feeds manually:
+        # [feeds.my-notes]
+        # title = "My Notes"
+        # path = "/some/path"
+        # pattern = "*.md"
+    """))
+
+
+# ---------------------------------------------------------------------------
+# Feed discovery
+# ---------------------------------------------------------------------------
+
+class Feed:
+    __slots__ = ("slug", "title", "kind", "directory", "pattern", "entries")
+
+    def __init__(self, slug: str, title: str, kind: str, directory: Path, pattern: str = "*.md"):
+        self.slug = slug
+        self.title = title
+        self.kind = kind  # "worklog", "kb", "project"
+        self.directory = directory
+        self.pattern = pattern
+        self.entries = None  # lazy-loaded
+
+    def __repr__(self):
+        return f"Feed({self.slug!r}, {self.title!r}, {self.kind!r})"
+
+
+def slug_from_path(path: Path, root: Path) -> str:
+    """Derive a URL slug from a directory's path relative to the root."""
+    rel = path.relative_to(root)
+    parts = list(rel.parts)
+    cleaned = []
+    for p in parts:
+        if p in ("docs",):
+            continue
+        cleaned.append(p)
+    return "-".join(cleaned) if cleaned else rel.name
+
+
+def discover_feeds(roots: list[str]) -> list[Feed]:
+    """Walk root directories and discover feed-worthy content."""
+    feeds = []
+    seen_dirs = set()
+
+    for root_str in roots:
+        root = Path(root_str).expanduser().resolve()
+        if not root.is_dir():
+            continue
+
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+            # Prune skipped directories
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+
+            dp = Path(dirpath)
+
+            # 1. Worklog feeds: directory named "worklog" with date-named files
+            if dp.name == "worklog":
+                date_files = list(dp.glob("2*.md"))
+                if date_files:
+                    slug = slug_from_path(dp, root)
+                    # Derive a nice title from the parent project
+                    project = slug_from_path(dp.parent, root).replace("-", " ").title() if dp.parent != root else "Main"
+                    feeds.append(Feed(
+                        slug=slug,
+                        title=f"Worklog: {project}",
+                        kind="worklog",
+                        directory=dp,
+                        pattern="2*.md",
+                    ))
+                    seen_dirs.add(dp)
+                dirnames.clear()  # don't recurse into worklog
+                continue
+
+            # 2. KB category feeds: directories under */kb/
+            if dp.name == "kb" or (dp.parent.name == "kb" and dp.name != "kb"):
+                pass  # handled below
+
+            if dp.parent.name == "kb" and dp != root:
+                md_files = list(dp.glob("*.md"))
+                md_files = [f for f in md_files if f.name not in SKIP_FILES]
+                if md_files:
+                    kb_root = dp.parent.parent  # project root above kb/
+                    project_slug = slug_from_path(kb_root, root)
+                    cat = dp.name.replace("-", " ").title()
+                    slug = f"{project_slug}-kb-{dp.name}" if project_slug else f"kb-{dp.name}"
+                    feeds.append(Feed(
+                        slug=slug,
+                        title=f"KB: {cat}" + (f" ({project_slug})" if project_slug else ""),
+                        kind="kb",
+                        directory=dp,
+                    ))
+                    seen_dirs.add(dp)
+                continue
+
+            # Also handle kb/ root level files (not in a subdirectory)
+            if dp.name == "kb":
+                seen_dirs.add(dp)
+                continue
+
+    # 3. Project doc feeds: */docs/ directories with markdown not covered above
+    for root_str in roots:
+        root = Path(root_str).expanduser().resolve()
+        if not root.is_dir():
+            continue
+
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+
+            dp = Path(dirpath)
+
+            if dp.name != "docs" or dp in seen_dirs:
+                continue
+
+            # Skip if this docs/ contains kb/ or worklog/ (handled above)
+            md_files = [
+                f for f in dp.glob("*.md")
+                if f.name not in SKIP_FILES and f.is_file()
+            ]
+            if not md_files:
+                continue
+
+            # Check this isn't already covered
+            if any(dp == f.directory or dp in f.directory.parents for f in feeds):
+                continue
+
+            slug = slug_from_path(dp, root)
+            project = slug_from_path(dp.parent, root).replace("-", " ").title() if dp.parent != root else "Docs"
+            feeds.append(Feed(
+                slug=slug,
+                title=f"Docs: {project}",
+                kind="project",
+                directory=dp,
+            ))
+            seen_dirs.add(dp)
+
+    feeds.sort(key=lambda f: ({"worklog": 0, "kb": 1, "project": 2}[f.kind], f.slug))
+    return feeds
+
+
+# ---------------------------------------------------------------------------
+# Entry loading
+# ---------------------------------------------------------------------------
+
+class Entry:
+    __slots__ = ("path", "title", "date", "content_html")
+
+    def __init__(self, path: Path, title: str, date: datetime, content_html: str):
+        self.path = path
+        self.title = title
+        self.date = date
+        self.content_html = content_html
+
+
+def extract_title(text: str, fallback: str) -> str:
+    """Pull the first meaningful heading or session focus line as the entry title."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^## Session Focus\s*$", line):
+            rest = "\n".join(lines[i + 1:]).lstrip("\n")
+            first_line = rest.split("\n", 1)[0].strip()
+            if first_line:
+                return first_line
+        m = re.match(r"^#\s+(.+)", line)
+        if m:
+            heading = m.group(1).strip()
+            # Skip headings that are just dates or generic
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", heading) and "worklog" not in heading.lower():
+                return heading
+    for line in lines:
+        m = re.match(r"^###\s+(.+)", line)
+        if m:
+            return m.group(1).strip()
+    return fallback
+
+
+def markdown_to_html_simple(md: str) -> str:
+    """Minimal markdown -> HTML for feed content."""
+    lines = md.splitlines()
+    out = []
+    in_list = False
+    in_code = False
+    in_table = False
+
+    for line in lines:
+        if line.strip().startswith("```"):
+            if in_code:
+                out.append("</code></pre>")
+                in_code = False
+            else:
+                out.append("<pre><code>")
+                in_code = True
+            continue
+        if in_code:
+            out.append(html.escape(line))
+            continue
+
+        if in_list and not line.strip().startswith("- ") and line.strip():
+            out.append("</ul>")
+            in_list = False
+
+        if in_table and not line.strip().startswith("|"):
+            out.append("</tbody></table>")
+            in_table = False
+
+        stripped = line.strip()
+
+        m = re.match(r"^(#{1,4})\s+(.+)", stripped)
+        if m:
+            level = len(m.group(1))
+            out.append(f"<h{level}>{html.escape(m.group(2))}</h{level}>")
+            continue
+
+        if stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if all(re.match(r"^[-:]+$", c) for c in cells):
+                continue
+            if not in_table:
+                out.append("<table><thead><tr>")
+                for c in cells:
+                    out.append(f"<th>{html.escape(c)}</th>")
+                out.append("</tr></thead><tbody>")
+                in_table = True
+            else:
+                out.append("<tr>")
+                for c in cells:
+                    out.append(f"<td>{html.escape(c)}</td>")
+                out.append("</tr>")
+            continue
+
+        if stripped.startswith("- "):
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            content = stripped[2:]
+            content = re.sub(
+                r"\*\*(.+?)\*\*", lambda m: f"<strong>{html.escape(m.group(1))}</strong>", content
+            )
+            out.append(f"<li>{content}</li>")
+            continue
+
+        if not stripped:
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            continue
+
+        text = html.escape(stripped)
+        text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+        text = re.sub(r"`(.+?)`", r"<code>\1</code>", text)
+        text = re.sub(
+            r"\[(.+?)\]\((.+?)\)",
+            lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>',
+            text,
+        )
+        out.append(f"<p>{text}</p>")
+
+    if in_list:
+        out.append("</ul>")
+    if in_code:
+        out.append("</code></pre>")
+    if in_table:
+        out.append("</tbody></table>")
+
+    return "\n".join(out)
+
+
+def load_entries(feed: Feed) -> list[Entry]:
+    """Load and parse entries for a feed."""
+    if feed.entries is not None:
+        return feed.entries
+
+    entries = []
+    for path in feed.directory.glob(feed.pattern):
+        if not path.is_file() or path.name in SKIP_FILES:
+            continue
+
+        text = path.read_text(errors="replace")
+
+        if feed.kind == "worklog":
+            date_str = path.stem
+            try:
+                date = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            title = f"{date_str}: {extract_title(text, date_str)}"
+        else:
+            mtime = path.stat().st_mtime
+            date = datetime.fromtimestamp(mtime, tz=timezone.utc)
+            title = extract_title(text, path.stem.replace("-", " ").title())
+
+        content_html = markdown_to_html_simple(text)
+        entries.append(Entry(path=path, title=title, date=date, content_html=content_html))
+
+    entries.sort(key=lambda e: e.date, reverse=True)
+    feed.entries = entries
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Atom feed generation
+# ---------------------------------------------------------------------------
+
+def build_atom_feed(feed: Feed, author: str, port: int) -> bytes:
+    """Generate an Atom XML feed."""
+    entries = load_entries(feed)
+    base_url = f"http://localhost:{port}"
+    feed_url = f"{base_url}/feeds/{quote(feed.slug)}/atom.xml"
+    feed_id = f"urn:worklog-server:{feed.slug}"
+
+    atom = Element("feed", xmlns="http://www.w3.org/2005/Atom")
+    SubElement(atom, "title").text = feed.title
+    SubElement(atom, "id").text = feed_id
+    SubElement(atom, "link", rel="self", href=feed_url)
+    SubElement(atom, "updated").text = entries[0].date.isoformat() if entries else datetime.now(timezone.utc).isoformat()
+
+    if author:
+        author_el = SubElement(atom, "author")
+        SubElement(author_el, "name").text = author
+
+    for entry in entries:
+        entry_el = SubElement(atom, "entry")
+        SubElement(entry_el, "title").text = entry.title
+        SubElement(entry_el, "id").text = f"{feed_id}:{entry.path.stem}"
+        SubElement(entry_el, "updated").text = entry.date.isoformat()
+        content_el = SubElement(entry_el, "content", type="html")
+        content_el.text = entry.content_html
+
+    indent(atom)
+    return b'<?xml version="1.0" encoding="utf-8"?>\n' + tostring(atom, encoding="unicode").encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# OPML generation
+# ---------------------------------------------------------------------------
+
+def build_opml(feeds: list[Feed], port: int) -> bytes:
+    """Generate an OPML document with feeds grouped by kind."""
+    base_url = f"http://localhost:{port}"
+
+    opml = Element("opml", version="2.0")
+    head = SubElement(opml, "head")
+    SubElement(head, "title").text = "worklog-server"
+    SubElement(head, "dateCreated").text = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S %z")
+
+    body = SubElement(opml, "body")
+
+    groups = {
+        "worklog": ("Worklogs", []),
+        "kb": ("Knowledge Base", []),
+        "project": ("Project Docs", []),
+    }
+    for feed in feeds:
+        groups[feed.kind][1].append(feed)
+
+    for kind in ("worklog", "kb", "project"):
+        group_title, group_feeds = groups[kind]
+        if not group_feeds:
+            continue
+        outline = SubElement(body, "outline", text=group_title, title=group_title)
+        for feed in group_feeds:
+            feed_url = f"{base_url}/feeds/{quote(feed.slug)}/atom.xml"
+            SubElement(outline, "outline",
+                       type="rss",
+                       text=feed.title,
+                       title=feed.title,
+                       xmlUrl=feed_url,
+                       htmlUrl=base_url)
+
+    indent(opml)
+    return b'<?xml version="1.0" encoding="utf-8"?>\n' + tostring(opml, encoding="unicode").encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# HTML index page
+# ---------------------------------------------------------------------------
+
+def build_index_html(feeds: list[Feed], port: int) -> str:
+    """Generate the index page listing all feeds."""
+    base_url = f"http://localhost:{port}"
+    rows = []
+
+    current_kind = None
+    for feed in feeds:
+        entries = load_entries(feed)
+        count = len(entries)
+        latest = entries[0].date.strftime("%Y-%m-%d") if entries else "—"
+        feed_url = f"/feeds/{quote(feed.slug)}/atom.xml"
+        subscribe_url = f"feed://localhost:{port}/feeds/{quote(feed.slug)}/atom.xml"
+
+        if feed.kind != current_kind:
+            kind_label = {"worklog": "Worklogs", "kb": "Knowledge Base", "project": "Project Docs"}[feed.kind]
+            rows.append(f'<tr class="section"><td colspan="4">{html.escape(kind_label)}</td></tr>')
+            current_kind = feed.kind
+
+        rows.append(f"""<tr>
+  <td><a href="{feed_url}">{html.escape(feed.title)}</a></td>
+  <td class="num">{count}</td>
+  <td>{latest}</td>
+  <td><a href="{subscribe_url}">subscribe</a></td>
+</tr>""")
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>worklog-server</title>
+<style>
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  body {{ font-family: -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif;
+         max-width: 720px; margin: 40px auto; padding: 0 20px;
+         color: #222; background: #fff; line-height: 1.5; }}
+  h1 {{ font-size: 1.4rem; font-weight: 600; margin-bottom: 8px; }}
+  .meta {{ font-size: 0.85rem; color: #666; margin-bottom: 24px; }}
+  .meta a {{ color: #444; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
+  th {{ text-align: left; font-weight: 500; border-bottom: 2px solid #222;
+       padding: 6px 8px; font-size: 0.75rem; text-transform: uppercase;
+       letter-spacing: 0.05em; color: #666; }}
+  td {{ padding: 5px 8px; border-bottom: 1px solid #eee; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  tr.section td {{ font-weight: 600; padding-top: 16px; border-bottom: 1px solid #ccc;
+                   font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em;
+                   color: #555; }}
+  a {{ color: #0055aa; text-decoration: none; }}
+  a:hover {{ text-decoration: underline; }}
+</style>
+</head>
+<body>
+  <h1>worklog-server</h1>
+  <p class="meta"><a href="/opml" download="worklog-server.opml">OPML</a> (import in your feed reader)</p>
+  <table>
+    <thead>
+      <tr><th>Feed</th><th class="num">Entries</th><th>Latest</th><th></th></tr>
+    </thead>
+    <tbody>
+      {"".join(rows)}
+    </tbody>
+  </table>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP handler
+# ---------------------------------------------------------------------------
+
+class FeedHandler(BaseHTTPRequestHandler):
+    feeds: list[Feed] = []
+    config: dict = {}
+
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+
+        if path == "/":
+            self._respond(200, "text/html", build_index_html(self.feeds, self.config["port"]).encode())
+        elif path == "/opml":
+            body = build_opml(self.feeds, self.config["port"])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/x-opml; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="worklog-server.opml"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path.startswith("/feeds/") and path.endswith("/atom.xml"):
+            slug = path[len("/feeds/"):-len("/atom.xml")]
+            feed = next((f for f in self.feeds if f.slug == slug), None)
+            if feed:
+                # Clear cached entries so we re-read from disk
+                feed.entries = None
+                self._respond(200, "application/atom+xml",
+                              build_atom_feed(feed, self.config["author"], self.config["port"]))
+            else:
+                self._respond(404, "text/plain", b"Feed not found")
+        else:
+            self._respond(404, "text/plain", b"Not found")
+
+    def _respond(self, status: int, content_type: str, body: bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]}")
+
+
+# ---------------------------------------------------------------------------
+# CLI commands
+# ---------------------------------------------------------------------------
+
+def cmd_list(feeds: list[Feed]):
+    """Print discovered feeds."""
+    current_kind = None
+    total_entries = 0
+    for feed in feeds:
+        if feed.kind != current_kind:
+            label = {"worklog": "WORKLOGS", "kb": "KNOWLEDGE BASE", "project": "PROJECT DOCS"}[feed.kind]
+            print(f"\n  {label}")
+            current_kind = feed.kind
+
+        entries = load_entries(feed)
+        count = len(entries)
+        total_entries += count
+        latest = entries[0].date.strftime("%Y-%m-%d") if entries else "none"
+        print(f"    {feed.slug:<40s}  {count:3d} entries  latest: {latest}")
+        print(f"      {feed.directory}")
+
+    print(f"\n  {len(feeds)} feeds, {total_entries} total entries\n")
+
+
+def cmd_install(config: dict):
+    """Install and load launchd plist."""
+    script_path = Path(__file__).resolve()
+    python_path = sys.executable
+    port = config["port"]
+
+    program_args = f"""\
+            <string>{python_path}</string>
+            <string>{script_path}</string>
+            <string>--port</string>
+            <string>{port}</string>"""
+
+    # Pass through roots from config so launchd uses the same scan paths
+    for root in config["roots"]:
+        program_args += f"""
+            <string>--root</string>
+            <string>{root}</string>"""
+
+    if config["author"]:
+        program_args += f"""
+            <string>--author</string>
+            <string>{config["author"]}</string>"""
+
+    plist = textwrap.dedent(f"""\
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>{PLIST_LABEL}</string>
+            <key>ProgramArguments</key>
+            <array>
+    {program_args}
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <true/>
+            <key>StandardOutPath</key>
+            <string>/tmp/worklog-server.log</string>
+            <key>StandardErrorPath</key>
+            <string>/tmp/worklog-server.log</string>
+        </dict>
+        </plist>
+    """)
+
+    PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PLIST_PATH.write_text(plist)
+    subprocess.run(["launchctl", "load", str(PLIST_PATH)], check=True)
+    print(f"Installed and loaded {PLIST_PATH}")
+    print(f"Server will start on port {port}")
+    print(f"Python: {python_path}")
+
+
+def cmd_uninstall():
+    """Unload and remove launchd plist."""
+    if PLIST_PATH.exists():
+        subprocess.run(["launchctl", "unload", str(PLIST_PATH)], check=False)
+        PLIST_PATH.unlink()
+        print(f"Removed {PLIST_PATH}")
+    else:
+        print("Not installed.")
+
+
+def cmd_serve(feeds: list[Feed], config: dict):
+    """Start the HTTP server."""
+    port = config["port"]
+    FeedHandler.feeds = feeds
+    FeedHandler.config = config
+    server = HTTPServer(("127.0.0.1", port), FeedHandler)
+    print(f"worklog-server listening on http://localhost:{port}")
+    print(f"  {len(feeds)} feeds discovered")
+    print(f"  OPML: http://localhost:{port}/opml")
+    print()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="Local markdown feed server")
+    parser.add_argument("--list", action="store_true", help="List discovered feeds and exit")
+    parser.add_argument("--install", action="store_true", help="Install launchd service")
+    parser.add_argument("--uninstall", action="store_true", help="Remove launchd service")
+    parser.add_argument("--port", type=int, help="Override server port")
+    parser.add_argument("--author", type=str, help="Feed author name")
+    parser.add_argument("--root", type=str, action="append", dest="roots", metavar="PATH",
+                        help="Directory to scan (repeatable; default: current directory)")
+    args = parser.parse_args()
+
+    if args.uninstall:
+        cmd_uninstall()
+        return
+
+    ensure_config()
+    config = load_config()
+
+    # CLI flags override config
+    if args.port:
+        config["port"] = args.port
+    if args.author is not None:
+        config["author"] = args.author
+    if args.roots:
+        config["roots"] = args.roots
+
+    if args.install:
+        cmd_install(config)
+        return
+
+    feeds = discover_feeds(config["roots"])
+
+    # Add extra feeds from config
+    for slug, extra in config.get("extra_feeds", {}).items():
+        if isinstance(extra, dict) and "path" in extra:
+            path = Path(extra["path"]).expanduser()
+            if path.is_dir():
+                feeds.append(Feed(
+                    slug=slug,
+                    title=extra.get("title", slug.replace("-", " ").title()),
+                    kind="project",
+                    directory=path,
+                    pattern=extra.get("pattern", "*.md"),
+                ))
+
+    if args.list:
+        cmd_list(feeds)
+        return
+
+    cmd_serve(feeds, config)
+
+
+if __name__ == "__main__":
+    main()
