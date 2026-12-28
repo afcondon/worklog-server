@@ -365,7 +365,10 @@ def load_entries(feed: Feed) -> list[Entry]:
         text = path.read_text(errors="replace")
 
         if feed.kind == "worklog":
-            date_str = path.stem
+            # A day's log is one file (2026-12-28.md) or, since 2026-12-28,
+            # one per session (2026-12-28.mini.hobgoblin-door.md): the date
+            # is the name's first ten characters either way.
+            date_str = path.stem[:10]
             try:
                 date = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             except ValueError:
